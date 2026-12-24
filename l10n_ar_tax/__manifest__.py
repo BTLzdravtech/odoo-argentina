@@ -19,13 +19,14 @@
 ##############################################################################
 {
     "name": "Automatic Argentinian Withholdings on Payments",
-    "version": "18.0.1.44.0",
+    "version": "18.0.1.45.0",
     "author": "ADHOC SA,Odoo Community Association (OCA)",
     "website": "www.adhoc.com.ar",
     "license": "AGPL-3",
     "category": "Accounting & Finance",
     "data": [
         "security/ir.model.access.csv",
+        "security/ir_rule.xml",
         "data/ir_cron_data.xml",
         "data/ir_actions_server_data.xml",
         "views/report_withholding_certificate_templates.xml",
