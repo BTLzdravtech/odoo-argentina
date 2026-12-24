@@ -58,6 +58,14 @@ class AccountMove(models.Model):
         return super().action_post()
 
     def write(self, vals):
+        # The credit note rules run again only if this write changes what they decide on (see
+        # _l10n_ar_credit_note_perception_state): a perception the user adds or removes by hand is kept. Not on
+        # internal writes (they run inside the tax lines sync, where changing taxes leaves the tax lines out of date).
+        before = {}
+        if {"invoice_line_ids", "invoice_date", "partner_id"} & set(vals) and not self.env.context.get(
+            "l10n_ar_skip_credit_note_rules"
+        ):
+            before = {move: move._l10n_ar_credit_note_perception_state() for move in self._l10n_ar_credit_note_drafts()}
         res = super().write(vals)
         # Si el invoice_date cambia, recomputamos las percepciones.
         # En Odoo 18+, cuando el guardado viene de un formulario (UI), los 'tax_ids' de las líneas
@@ -65,10 +73,9 @@ class AccountMove(models.Model):
         # Si el usuario editó las líneas, no queremos re-ejecutar nuestra lógica de refresco automático.
         if "invoice_date" in vals and "invoice_line_ids" not in vals:
             self._l10n_ar_recompute_fiscal_position_taxes()
-        elif "invoice_line_ids" in vals and not self.env.context.get("l10n_ar_skip_credit_note_rules"):
-            # Editing the lines can turn a total credit note into a partial one. Only on line edits: internal writes
-            # run inside the tax lines sync, and changing taxes there leaves the tax lines out of date.
-            self._l10n_ar_apply_credit_note_perception_rules()
+        self.filtered(
+            lambda m: m in before and m._l10n_ar_credit_note_perception_state() != before[m]
+        )._l10n_ar_apply_credit_note_perception_rules()
         return res
 
     @api.model_create_multi
@@ -123,7 +130,12 @@ class AccountMove(models.Model):
                 target_taxes = self.env["account.tax"] if line.display_type != "product" else new_taxes
                 if to_unlink._origin != target_taxes:
                     line.tax_ids = (line.tax_ids - to_unlink) | target_taxes
-        self._l10n_ar_apply_credit_note_perception_rules()
+        # In the form, only if the change affects what the rules decide on (or the record is new). On saved records
+        # _origin is the record itself: there write() decides.
+        self._l10n_ar_credit_note_drafts().filtered(
+            lambda m: not m._origin
+            or m._l10n_ar_credit_note_perception_state() != m._origin._l10n_ar_credit_note_perception_state()
+        )._l10n_ar_apply_credit_note_perception_rules()
 
     def _l10n_ar_credit_note_perception_rules_enabled(self):
         """Feature flag: reglas de percepciones en NC por jurisdicción. Se activa a mano por base con el
@@ -135,11 +147,26 @@ class AccountMove(models.Model):
             default=False,
         )
 
+    def _l10n_ar_credit_note_drafts(self):
+        """NC de cliente en borrador a las que se aplican las reglas (vacío si el parámetro no está activo)."""
+        if not self._l10n_ar_credit_note_perception_rules_enabled():
+            return self.browse()
+        return self.filtered(lambda x: x.move_type == "out_refund" and x.state == "draft")
+
+    def _l10n_ar_credit_note_perception_state(self):
+        """Lo que deciden las reglas: la factura que la NC anula totalmente y si AGIP sigue en plazo. Las reglas se
+        vuelven a aplicar solo cuando esto cambia; si no, se respetan las percepciones que el usuario cambió a mano.
+        """
+        self.ensure_one()
+        invoice = self._l10n_ar_get_total_refund_invoice()
+        return invoice, bool(invoice) and self._l10n_ar_credit_note_in_agip_term(invoice)
+
     def _l10n_ar_apply_credit_note_perception_rules(self):
         """Ajusta las percepciones de AGIP y ARBA de las NC de cliente en borrador; las del resto de las jurisdicciones
         no se tocan. Solo si está activo el parámetro (ver _l10n_ar_credit_note_perception_rules_enabled).
         - Si la NC anula totalmente una factura, cada línea lleva las percepciones de AGIP y ARBA de la línea de la
-          factura que anula, si la jurisdicción las admite (ver _l10n_ar_credit_note_allows_perception).
+          factura que anula, si la jurisdicción las admite (ver _l10n_ar_credit_note_allows_perception) y si valen en
+          la compañía de la NC.
         - Si no, no lleva percepciones de AGIP ni de ARBA.
         """
         if not self._l10n_ar_credit_note_perception_rules_enabled():
@@ -151,6 +178,8 @@ class AccountMove(models.Model):
 
         for move in self.filtered(lambda x: x.move_type == "out_refund" and x.state == "draft"):
             invoice = move._l10n_ar_get_total_refund_invoice()
+            # The invoice can be of a parent company: only its taxes valid in this company are copied
+            company_domain = self.env["account.tax"]._check_company_domain(move.company_id)
             commands = []
             for line in move.invoice_line_ids.filtered(lambda x: x.display_type == "product"):
                 # Taken from the invoice line, not recomputed: it keeps manual changes and avoids querying the padron
@@ -161,6 +190,7 @@ class AccountMove(models.Model):
                     .filtered(
                         lambda x, move=move, invoice=invoice: move._l10n_ar_credit_note_allows_perception(x, invoice)
                     )
+                    .filtered_domain(company_domain)
                 )
                 restricted = line.tax_ids.filtered(is_restricted)
                 if restricted._origin == allowed:
@@ -196,11 +226,16 @@ class AccountMove(models.Model):
         """
         self.ensure_one()
         if tax.l10n_ar_state_id.jurisdiction_code == "901":
-            refund_date = self.invoice_date or fields.Date.context_today(self)
-            invoice_date = invoice.invoice_date or invoice.date
-            months = (refund_date.year - invoice_date.year) * 12 + refund_date.month - invoice_date.month
-            return months <= 2
+            return self._l10n_ar_credit_note_in_agip_term(invoice)
         return True
+
+    def _l10n_ar_credit_note_in_agip_term(self, invoice):
+        """Si esta NC está dentro de los 2 períodos mensuales siguientes a 'invoice' (sin fecha, se toma la del día)."""
+        self.ensure_one()
+        refund_date = self.invoice_date or fields.Date.context_today(self)
+        invoice_date = invoice.invoice_date or invoice.date
+        months = (refund_date.year - invoice_date.year) * 12 + refund_date.month - invoice_date.month
+        return months <= 2
 
     def _l10n_ar_get_total_refund_invoice(self):
         """Factura que esta NC anula totalmente: del mismo contacto, posteada, con el mismo importe sin impuestos y
@@ -217,6 +252,8 @@ class AccountMove(models.Model):
         invoices = invoices.filtered(
             lambda m: m.move_type == "out_invoice"
             and m.state == "posted"
+            # A sale can invoice in another company: that invoice is not the one this credit note refunds
+            and m.company_id.root_id == self.company_id.root_id
             and m.partner_id == self.partner_id
             and self.currency_id.is_zero(m.amount_untaxed - self.amount_untaxed)
             and not m.reversal_move_ids.filtered(lambda r: r.state == "posted" and r != self)
@@ -229,6 +266,8 @@ class AccountMove(models.Model):
         """
         recs = super().copy(default=default)
         recs._l10n_ar_recompute_fiscal_position_taxes()
+        # A copy (e.g. a reversal) is a new credit note: the rules propose its perceptions
+        recs._l10n_ar_apply_credit_note_perception_rules()
         return recs
 
     def button_draft(self):
